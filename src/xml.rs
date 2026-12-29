@@ -1898,7 +1898,17 @@ where
     #[cfg(feature = "rayon")]
     use rayon::prelude::*;
 
-    let mut out = vec![0u8; nu * (nb - 1) + np];
+    if nb == 0 {
+        return Ok(Vec::new());
+    }
+    let out_len = (nb - 1)
+        .checked_mul(nu)
+        .and_then(|n| n.checked_add(np))
+        .ok_or(ValidationError::InvalidDataFormat)?;
+    if nu == 0 && out_len > 0 {
+        return Err(ValidationError::InvalidDataFormat);
+    }
+    let mut out = vec![0u8; out_len];
     #[cfg(feature = "rayon")]
     let blocks_iter = compressed_block_offsets.par_windows(2).map(|window| {
         let (a, b) = unsafe { (*window.get_unchecked(0), *window.get_unchecked(1)) };
@@ -1974,23 +1984,31 @@ where
 
     // First we need to determine the number of blocks stored.
     let num_blocks = {
-        let encoded_header = &data[0..to_b64(header_bytes)];
+        let encoded_header = data
+            .get(0..to_b64(header_bytes))
+            .ok_or(ValidationError::InvalidDataFormat)?;
         let decoded_header = decode(encoded_header, buf)?;
         read_header_num(&mut Cursor::new(decoded_header), ei)?
     };
 
-    let full_header_bytes = header_bytes * (3 + num_blocks); // nb + nu + np + sum_i nc_i
+    let full_header_bytes = num_blocks
+        .checked_add(3)
+        .and_then(|n| header_bytes.checked_mul(n))
+        .ok_or(ValidationError::InvalidDataFormat)?; // nb + nu + np + sum_i nc_i
+    if full_header_bytes > data.len() {
+        return Err(ValidationError::InvalidDataFormat);
+    }
     buf.clear();
 
+    let start = to_b64(full_header_bytes);
     log::trace!("[decompress]: Num blocks: {:?}", num_blocks);
     log::trace!("[decompress]: header bytes: {:?}", header_bytes);
     log::trace!("[decompress]: full header bytes: {:?}", full_header_bytes);
-    log::trace!(
-        "[decompress]: full header bytes in base 64: {:?}",
-        to_b64(full_header_bytes)
-    );
+    log::trace!("[decompress]: full header bytes in base 64: {:?}", start);
 
-    let encoded_header = &data[0..to_b64(full_header_bytes)];
+    let encoded_header = data
+        .get(0..start)
+        .ok_or(ValidationError::InvalidDataFormat)?;
     let decoded_header = decode(encoded_header, buf)?;
     log::trace!(
         "[decompress]: Decoded header length: {:?}",
@@ -2002,23 +2020,36 @@ where
     log::trace!("[decompress]: Block size: {:?}", nu);
     let np = read_header_num(&mut header_cursor, ei)?; // Last block size before compression
     log::trace!("[decompress]: Last block size: {:?}", np);
-    let compressed_block_offsets: Vec<_> = std::iter::once(0)
-        .chain((0..num_blocks).scan(0, |state, _| {
-            *state += read_header_num(&mut header_cursor, ei).unwrap_or(0);
-            Some(*state)
-        }))
-        .collect();
-    let nc_total = *compressed_block_offsets.last().unwrap_or(&0);
+    let mut compressed_block_offsets = Vec::with_capacity(num_blocks + 1);
+    compressed_block_offsets.push(0);
+    let mut nc_total = 0usize;
+    for _ in 0..num_blocks {
+        let block_size = read_header_num(&mut header_cursor, ei)?;
+        nc_total = nc_total
+            .checked_add(block_size)
+            .ok_or(ValidationError::InvalidDataFormat)?;
+        compressed_block_offsets.push(nc_total);
+    }
     log::trace!(
         "[decompress]: Compressed offsets: {:?}",
         compressed_block_offsets
     );
     log::trace!("[decompress]: Total number of bytes: {:?}", nc_total);
+    if nc_total > data.len().saturating_sub(start) {
+        return Err(ValidationError::InvalidDataFormat);
+    }
     let num_data_bytes = to_b64(nc_total);
-    let start = to_b64(full_header_bytes);
+    let end = start
+        .checked_add(num_data_bytes)
+        .ok_or(ValidationError::InvalidDataFormat)?;
     buf.clear();
-    let encoded_data = &data[start..start + num_data_bytes];
+    let encoded_data = data
+        .get(start..end)
+        .ok_or(ValidationError::InvalidDataFormat)?;
     let decoded_data = decode(encoded_data, buf)?;
+    if nc_total > decoded_data.len() {
+        return Err(ValidationError::InvalidDataFormat);
+    }
 
     // Now that the data is decoded, what is left is to decompress it.
     match ei.compressor {
