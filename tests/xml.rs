@@ -421,3 +421,44 @@ fn single_tet_vtu() -> Result {
     assert_eq!(vtu, make_tet_vtu());
     Ok(())
 }
+
+#[test]
+fn compressed_header_overflow_and_bounds_return_error() {
+    use base64::Engine as _;
+
+    let make_xml = |num_blocks: u64| {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&num_blocks.to_le_bytes());
+        raw.extend_from_slice(&[0u8; 24]);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+        format!(
+            r#"<?xml version="1.0"?>
+<VTKFile type="UnstructuredGrid" version="1.0" byte_order="LittleEndian" header_type="UInt64" compressor="vtkZLibDataCompressor">
+  <UnstructuredGrid>
+    <Piece NumberOfPoints="1" NumberOfCells="0">
+      <Points>
+        <DataArray type="Float32" NumberOfComponents="3" format="binary">{b64}</DataArray>
+      </Points>
+      <Cells>
+        <DataArray type="Int32" Name="connectivity" format="ascii"/>
+        <DataArray type="Int32" Name="offsets" format="ascii"/>
+        <DataArray type="UInt8" Name="types" format="ascii"/>
+      </Cells>
+    </Piece>
+  </UnstructuredGrid>
+</VTKFile>"#
+        )
+    };
+
+    // Overflowing 3 + num_blocks or header_bytes * (3 + num_blocks), as well as
+    // num_blocks exceeding available input bytes, must return an error instead of
+    // panicking or looping unboundedly.
+    for num_blocks in [1u64 << 61, (1u64 << 61) + 1, u64::MAX, 1000] {
+        let xml = make_xml(num_blocks);
+        let res = Vtk::parse_xml(xml.as_bytes());
+        assert!(
+            res.is_err(),
+            "expected error for invalid num_blocks={num_blocks}, got Ok"
+        );
+    }
+}
